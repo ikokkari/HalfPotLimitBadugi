@@ -11,7 +11,7 @@ import java.util.concurrent.*;
  * always reproduces the same tournament exactly.
  *
  * <pre>
- * java -cp out plbadugi.PLBadugiRunner [--seed N] [--hands N] [--threads N] Agent1 Agent2 ...
+ * java -cp out plbadugi.PLBadugiRunner [--seed N] [--hands N] [--threads N] [--warn SECONDS] Agent1 Agent2 ...
  * java -cp out plbadugi.PLBadugiRunner --watch N Agent1 Agent2
  * </pre>
  * Agent names without a package are looked up in the package {@code plbadugi.players}.
@@ -27,6 +27,8 @@ public final class PLBadugiRunner {
     public static final int HANDS_PER_MATCH = 10_000;
     /** The minimum bet or raise in each betting round, indexed by the number of draws remaining. */
     private static final int[] MIN_BET = {4, 2, 2, 1};
+    /** How many seconds a match may run before the tournament prints a warning about it. */
+    private static long warnSeconds = 600;
 
     private PLBadugiRunner() { }
 
@@ -250,26 +252,60 @@ public final class PLBadugiRunner {
         int n = classes.size();
         List<int[]> pairs = new ArrayList<>();
         for(int i = 0; i < n; i++) { for(int j = i + 1; j < n; j++) { pairs.add(new int[] { i, j }); } }
+        out.printf("Tournament seed %d, %d hands per match, %d matches.%n%n", seed, hands, pairs.size());
+        out.flush();
         ExecutorService pool = Executors.newFixedThreadPool(threads);
-        List<Future<MatchResult>> futures = new ArrayList<>();
+        CompletionService<Integer> done = new ExecutorCompletionService<>(pool);
+        MatchResult[] results = new MatchResult[pairs.size()];
+        Map<Integer, Long> running = new ConcurrentHashMap<>(); // match index -> start time in nanoseconds
         for(int k = 0; k < pairs.size(); k++) {
             int[] pr = pairs.get(k);
             long matchSeed = mix(seed, k);
-            futures.add(pool.submit(() -> playMatch(classes.get(pr[0]), classes.get(pr[1]), matchSeed, hands, null)));
+            int index = k;
+            done.submit(() -> {
+                running.put(index, System.nanoTime());
+                try { results[index] = playMatch(classes.get(pr[0]), classes.get(pr[1]), matchSeed, hands, null); }
+                finally { running.remove(index); }
+                return index;
+            });
         }
-        PrintStream realOut = System.out, realErr = System.err;
+        // A watchdog that names every match still running after the warning time, once per match,
+        // so that an agent stuck in an infinite loop can be found from the output.
+        Set<Integer> warned = ConcurrentHashMap.newKeySet();
+        ScheduledExecutorService watchdog = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "watchdog"); t.setDaemon(true); return t;
+        });
+        watchdog.scheduleAtFixedRate(() -> {
+            long now = System.nanoTime();
+            for(Map.Entry<Integer, Long> e: running.entrySet()) {
+                if(now - e.getValue() > warnSeconds * 1_000_000_000L && warned.add(e.getKey())) {
+                    int[] pr = pairs.get(e.getKey());
+                    out.printf("WARNING: %s vs. %s still running after %d seconds.%n",
+                            classes.get(pr[0]).getSimpleName(), classes.get(pr[1]).getSimpleName(),
+                            (now - e.getValue()) / 1_000_000_000L);
+                    out.flush();
+                }
+            }
+        }, 1, 1, TimeUnit.SECONDS);
+        // Agents are silenced while the matches are played, but each match result is printed and
+        // flushed as soon as that match finishes, so a stuck match is easy to identify.
         PrintStream silent = new PrintStream(OutputStream.nullOutputStream());
+        PrintStream realOut = System.out, realErr = System.err;
         System.setOut(silent); System.setErr(silent);
-        List<MatchResult> results = new ArrayList<>();
-        try { for(Future<MatchResult> f: futures) { results.add(f.get()); } }
-        finally { System.setOut(realOut); System.setErr(realErr); pool.shutdown(); }
+        try {
+            for(int count = 1; count <= pairs.size(); count++) {
+                MatchResult r = results[done.take().get()];
+                out.printf("[%d/%d] %-20s vs. %-20s %+12d%n", count, pairs.size(), r.nameA(), r.nameB(), r.scoreA());
+                out.flush();
+            }
+        }
+        finally { System.setOut(realOut); System.setErr(realErr); pool.shutdown(); watchdog.shutdownNow(); }
 
         int[] matchpoints = new int[n];
         long[] chips = new long[n], decisions = new long[n], nanos = new long[n], errors = new long[n];
         String[] names = new String[n], authors = new String[n], firstErrors = new String[n];
-        out.printf("Tournament seed %d, %d hands per match.%n%n", seed, hands);
-        for(int k = 0; k < results.size(); k++) {
-            MatchResult r = results.get(k);
+        for(int k = 0; k < results.length; k++) {
+            MatchResult r = results[k];
             int i = pairs.get(k)[0], j = pairs.get(k)[1];
             names[i] = classes.get(i).getSimpleName(); names[j] = classes.get(j).getSimpleName();
             authors[i] = r.authorA(); authors[j] = r.authorB();
@@ -281,7 +317,6 @@ public final class PLBadugiRunner {
             errors[i] += r.statsA().errors; errors[j] += r.statsB().errors;
             if(firstErrors[i] == null) { firstErrors[i] = r.statsA().firstError; }
             if(firstErrors[j] == null) { firstErrors[j] = r.statsB().firstError; }
-            out.printf("%-20s vs. %-20s %+12d%n", r.nameA(), r.nameB(), r.scoreA());
         }
         Integer[] order = new Integer[n];
         for(int i = 0; i < n; i++) { order[i] = i; }
@@ -300,7 +335,7 @@ public final class PLBadugiRunner {
 
     /** The example players, used when no agents are given on the command line. */
     private static final String[] EXAMPLES = {
-        "CallingStation", "Rock", "Maniac", "OddsCalculator", "Shark", "RLPlayer"
+            "CallingStation", "Rock", "Maniac", "OddsCalculator", "Shark", "RLPlayer"
     };
 
     private static Class<?> findClass(String name) throws ClassNotFoundException {
@@ -321,6 +356,7 @@ public final class PLBadugiRunner {
                 case "--hands" -> hands = Integer.parseInt(args[++i]);
                 case "--threads" -> threads = Integer.parseInt(args[++i]);
                 case "--watch" -> watch = Integer.parseInt(args[++i]);
+                case "--warn" -> warnSeconds = Long.parseLong(args[++i]);
                 default -> agents.add(args[i]);
             }
         }
