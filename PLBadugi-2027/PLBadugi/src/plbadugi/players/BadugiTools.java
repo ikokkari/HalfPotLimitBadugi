@@ -5,7 +5,9 @@ import java.util.*;
 
 /**
  * Tools shared by the example players: a standard drawing policy, and a Monte Carlo estimate of the
- * probability of winning at the showdown. Students may use these as they are, or copy and improve them.
+ * probability of winning at the showdown. DO NOT EDIT THIS CLASS, since the tournament always uses the
+ * original version! Your agent may call these methods as they are, and to change any of them, copy
+ * that code into your own agent class.
  * @author Ilkka Kokkarinen
  */
 public final class BadugiTools {
