@@ -1,0 +1,1 @@
+Much updated version of the author's old [Pot-Limit Badugi programming project](https://github.com/ikokkari/PLBadugi) for the old daytime version. Compared to pot limit, half-pot limit has less variance. Spec and code massively improved with help of Claude Opus 5.5.
